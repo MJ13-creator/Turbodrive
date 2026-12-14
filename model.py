@@ -1058,7 +1058,7 @@ def idea_hours(i):
             per_occurrence_savings = baseline - newp
         else:
             per_occurrence_savings = float(fd.get("manual",0) or 0)
-        return per_occurrence_savings * float(fd.get("fte",0) or 0) * FREQ_MULT.get(fd.get("freq","Daily"),1)
+        return per_occurrence_savings * FREQ_MULT.get(fd.get("freq","Daily"),1)
     except: return 0
 
 def kpi_card(value, label, color, sub="", icon=""):
@@ -2210,9 +2210,9 @@ def page_feasibility():
                 per_occurrence = 0.0
                 if baseline and baseline > newp:
                     per_occurrence = baseline - newp
-                annual_saved = per_occurrence * 1 * FREQ_MULT.get(freq, FREQ_MULT["Daily"])
-                roi = round((annual_saved / eng_ef) if eng_ef else 0.0, 2)
-                st.info(f"📈 Computed ROI: **{roi}**  —  Savings per occurrence: {per_occurrence} hrs  —  Annual saved hrs: {annual_saved:,.1f}")
+                annual_saved = per_occurrence * FREQ_MULT.get(freq, FREQ_MULT["Daily"])
+                roi = round(((annual_saved - eng_ef) / eng_ef * 100) if eng_ef else 0.0, 2)
+                st.info(f"📈 Computed ROI: **{roi}%**  —  Savings per occurrence: {per_occurrence} hrs  —  Annual saved hrs: {annual_saved:,.1f}")
 
                 bcol1, bcol2 = st.columns(2)
                 with bcol1:
@@ -3041,10 +3041,6 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
                     newp = float(fd.get("new_process_time") or 0) if fd.get("new_process_time") not in (None, "") else None
                 except:
                     newp = None
-                try:
-                    fte_val = float(fd.get("fte") or 0)
-                except:
-                    fte_val = 0.0
                 freq_val = fd.get("freq","Daily")
                 if baseline is not None and newp is not None and baseline > newp:
                     savings_per_occ = baseline - newp
@@ -3053,7 +3049,7 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
                         savings_per_occ = float(fd.get("manual", 0) or 0)
                     except:
                         savings_per_occ = 0.0
-                annual_saved = savings_per_occ * fte_val * FREQ_MULT.get(freq_val, FREQ_MULT["Daily"])
+                annual_saved = savings_per_occ * FREQ_MULT.get(freq_val, FREQ_MULT["Daily"])
 
                 row["Baseline (hrs)"] = baseline if baseline is not None else ""
                 row["New (hrs)"] = newp if newp is not None else ""
