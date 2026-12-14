@@ -200,6 +200,51 @@ def get_all():
     for r in (resp.data or []):
         try: r["feasibility_data"] = json.loads(r.get("feasibility_data") or "{}")
         except: r["feasibility_data"] = {}
+        fd = r["feasibility_data"] or {}
+
+        # Normalize legacy feasibility field names and values to the current formula.
+        alias_pairs = {
+            "baseline_process_time": ("baseline_process_time","baseline","baseline_time","baseline_hours","baseline_hrs"),
+            "new_process_time": ("new_process_time","new_process","new_time","new_hours","new_hrs"),
+            "eng": ("eng","automation_effort","automation_effort_hours","effort","effort_hours"),
+            "freq": ("freq","frequency","annual_frequency"),
+            "manual": ("manual","manual_effort","manual_savings","savings_per_occurrence","saving_hours"),
+        }
+        normalized = False
+        for canonical, aliases in alias_pairs.items():
+            if canonical not in fd:
+                for alias in aliases:
+                    if alias in fd:
+                        fd[canonical] = fd[alias]
+                        normalized = True
+                        break
+
+        freq = str(fd.get("freq","")).strip()
+        if freq:
+            freq_lookup = {x.lower(): x for x in FREQ_MULT}
+            if freq.lower() in freq_lookup:
+                fd["freq"] = freq_lookup[freq.lower()]
+                normalized = True
+
+        try:
+            baseline = float(fd.get("baseline_process_time", r.get("baseline_process_time", 0)) or 0)
+            newp = float(fd.get("new_process_time", r.get("new_process_time", 0)) or 0)
+            effort = float(fd.get("eng", r.get("automation_effort", r.get("eng", 0))) or 0)
+            freq = fd.get("freq", r.get("freq", r.get("frequency", "Daily")))
+            frequency = FREQ_MULT.get(str(freq).title(), FREQ_MULT.get(str(freq).capitalize(), 1))
+            savings_per_occurrence = baseline - newp if baseline > newp else float(fd.get("manual", r.get("manual", 0)) or 0)
+            annual_saved = savings_per_occurrence * frequency
+            roi = round(((annual_saved - effort) / effort * 100) if effort else 0.0, 2)
+            fd["annual_saved_hours"] = round(annual_saved, 2)
+            r["feasibility_data"] = fd
+            r["roi"] = roi
+
+            sb.table("ideas").update({
+                "roi": roi,
+                "feasibility_data": json.dumps(fd),
+            }).eq("id", r["id"]).execute()
+        except Exception:
+            pass
         rows.append(r)
     return rows
 
@@ -1052,15 +1097,22 @@ def idea_hours(i):
     fd = i.get("feasibility_data",{}) or {}
     draft = fd.get("_draft", {}) or {}
     try:
+        legacy_annual_saved = fd.get("annual_saved_hours") or fd.get("annual_saved") or fd.get("saved_hours") or i.get("annual_saved_hours")
         # Prefer explicit baseline/new process times when available: savings per occurrence
-        baseline = float(fd.get("baseline_process_time", draft.get("baseline_process_time", 0)) or 0)
-        newp = float(fd.get("new_process_time", draft.get("new_process_time", 0)) or 0)
+        baseline = float(fd.get("baseline_process_time") or fd.get("baseline") or draft.get("baseline_process_time") or i.get("baseline_process_time") or 0)
+        newp = float(fd.get("new_process_time") or fd.get("new_process") or draft.get("new_process_time") or i.get("new_process_time") or 0)
+        manual_savings = float(fd.get("manual") or fd.get("manual_effort") or fd.get("savings_per_occurrence") or i.get("manual") or 0)
+        if legacy_annual_saved not in (None, "") and not (baseline or manual_savings):
+            return float(legacy_annual_saved or 0)
         if baseline and baseline > newp:
             per_occurrence_savings = baseline - newp
         else:
-            per_occurrence_savings = float(fd.get("manual",0) or 0)
-        freq = fd.get("freq", draft.get("freq", "Daily"))
-        return per_occurrence_savings * FREQ_MULT.get(freq,1)
+            per_occurrence_savings = manual_savings
+
+        freq = fd.get("freq") or fd.get("frequency") or draft.get("freq") or i.get("freq") or i.get("frequency") or "Daily"
+        freq_key = str(freq).strip().lower()
+        freq_lookup = {key.lower(): value for key, value in FREQ_MULT.items()}
+        return per_occurrence_savings * freq_lookup.get(freq_key, 1)
     except: return 0
 
 def idea_roi(i):
@@ -1068,7 +1120,7 @@ def idea_roi(i):
     fd = i.get("feasibility_data",{}) or {}
     draft = fd.get("_draft", {}) or {}
     try:
-        eng_ef = float(fd.get("eng", draft.get("eng", 0)) or 0)
+        eng_ef = float(fd.get("eng") or fd.get("automation_effort") or fd.get("effort_hours") or draft.get("eng") or i.get("automation_effort") or i.get("eng") or 0)
     except:
         eng_ef = 0.0
     if not eng_ef:
