@@ -200,51 +200,6 @@ def get_all():
     for r in (resp.data or []):
         try: r["feasibility_data"] = json.loads(r.get("feasibility_data") or "{}")
         except: r["feasibility_data"] = {}
-        fd = r["feasibility_data"] or {}
-
-        # Normalize legacy feasibility field names and values to the current formula.
-        alias_pairs = {
-            "baseline_process_time": ("baseline_process_time","baseline","baseline_time","baseline_hours","baseline_hrs"),
-            "new_process_time": ("new_process_time","new_process","new_time","new_hours","new_hrs"),
-            "eng": ("eng","automation_effort","automation_effort_hours","effort","effort_hours"),
-            "freq": ("freq","frequency","annual_frequency"),
-            "manual": ("manual","manual_effort","manual_savings","savings_per_occurrence","saving_hours"),
-        }
-        normalized = False
-        for canonical, aliases in alias_pairs.items():
-            if canonical not in fd:
-                for alias in aliases:
-                    if alias in fd:
-                        fd[canonical] = fd[alias]
-                        normalized = True
-                        break
-
-        freq = str(fd.get("freq","")).strip()
-        if freq:
-            freq_lookup = {x.lower(): x for x in FREQ_MULT}
-            if freq.lower() in freq_lookup:
-                fd["freq"] = freq_lookup[freq.lower()]
-                normalized = True
-
-        try:
-            baseline = float(fd.get("baseline_process_time", r.get("baseline_process_time", 0)) or 0)
-            newp = float(fd.get("new_process_time", r.get("new_process_time", 0)) or 0)
-            effort = float(fd.get("eng", r.get("automation_effort", r.get("eng", 0))) or 0)
-            freq = fd.get("freq", r.get("freq", r.get("frequency", "Daily")))
-            frequency = FREQ_MULT.get(str(freq).title(), FREQ_MULT.get(str(freq).capitalize(), 1))
-            savings_per_occurrence = baseline - newp if baseline > newp else float(fd.get("manual", r.get("manual", 0)) or 0)
-            annual_saved = savings_per_occurrence * frequency
-            roi = round(((annual_saved - effort) / effort * 100) if effort else 0.0, 2)
-            fd["annual_saved_hours"] = round(annual_saved, 2)
-            r["feasibility_data"] = fd
-            r["roi"] = roi
-
-            sb.table("ideas").update({
-                "roi": roi,
-                "feasibility_data": json.dumps(fd),
-            }).eq("id", r["id"]).execute()
-        except Exception:
-            pass
         rows.append(r)
     return rows
 
@@ -392,15 +347,15 @@ def parse_d(s):
 CAT_RANK = {"Customer Requirement":0,"Internal":1}
 
 def priority_key(i):
-    return (CAT_RANK.get(i.get("category",""),2), -idea_roi(i), i.get("created_date",""))
+    return (CAT_RANK.get(i.get("category",""),2), -float(i.get("roi",0) or 0), i.get("created_date",""))
 
 def rank_ideas(ideas):
     ordered = sorted(ideas, key=priority_key)
     for idx,i in enumerate(ordered,1):
         cat = i.get("category","")
-        roi = idea_roi(i)
+        roi = float(i.get("roi",0) or 0)
         label = ("🔴 P1-Customer" if cat=="Customer Requirement" else "🟡 P2-Internal")
-        if roi: label += f" (ROI {roi:.1f}%)"
+        if roi: label += f" (ROI {roi:.1f})"
         label += f" #{idx}"
         i["priority_rank"] = idx; i["priority_label"] = label
     return ordered
@@ -1095,38 +1050,16 @@ def check_login(email, password):
 # ══════════════════════════════════════════════════════════════════════════════
 def idea_hours(i):
     fd = i.get("feasibility_data",{}) or {}
-    draft = fd.get("_draft", {}) or {}
     try:
-        legacy_annual_saved = fd.get("annual_saved_hours") or fd.get("annual_saved") or fd.get("saved_hours") or i.get("annual_saved_hours")
         # Prefer explicit baseline/new process times when available: savings per occurrence
-        baseline = float(fd.get("baseline_process_time") or fd.get("baseline") or draft.get("baseline_process_time") or i.get("baseline_process_time") or 0)
-        newp = float(fd.get("new_process_time") or fd.get("new_process") or draft.get("new_process_time") or i.get("new_process_time") or 0)
-        manual_savings = float(fd.get("manual") or fd.get("manual_effort") or fd.get("savings_per_occurrence") or i.get("manual") or 0)
-        if legacy_annual_saved not in (None, "") and not (baseline or manual_savings):
-            return float(legacy_annual_saved or 0)
+        baseline = float(fd.get("baseline_process_time", 0) or 0)
+        newp = float(fd.get("new_process_time", 0) or 0)
         if baseline and baseline > newp:
             per_occurrence_savings = baseline - newp
         else:
-            per_occurrence_savings = manual_savings
-
-        freq = fd.get("freq") or fd.get("frequency") or draft.get("freq") or i.get("freq") or i.get("frequency") or "Daily"
-        freq_key = str(freq).strip().lower()
-        freq_lookup = {key.lower(): value for key, value in FREQ_MULT.items()}
-        return per_occurrence_savings * freq_lookup.get(freq_key, 1)
+            per_occurrence_savings = float(fd.get("manual",0) or 0)
+        return per_occurrence_savings * float(fd.get("fte",0) or 0) * FREQ_MULT.get(fd.get("freq","Daily"),1)
     except: return 0
-
-def idea_roi(i):
-    """Return the recalculated Automation ROI percentage."""
-    fd = i.get("feasibility_data",{}) or {}
-    draft = fd.get("_draft", {}) or {}
-    try:
-        eng_ef = float(fd.get("eng") or fd.get("automation_effort") or fd.get("effort_hours") or draft.get("eng") or i.get("automation_effort") or i.get("eng") or 0)
-    except:
-        eng_ef = 0.0
-    if not eng_ef:
-        return 0.0
-    annual_saved = idea_hours(i)
-    return round(((annual_saved - eng_ef) / eng_ef) * 100, 2)
 
 def kpi_card(value, label, color, sub="", icon=""):
     """Legacy small KPI card — kept for Automation Category Breakdown mini-cards."""
@@ -1276,9 +1209,9 @@ def _render_kpi_row(total, completed, completed_pct, cust_hrs, int_hrs, cust_roi
                             "#14b8a6", "#2dd4bf", "Hours saved per year", "clock",
                             count=cust_hrs+int_hrs, count_format="comma", uid="c",
                             spark="M0,20 C10,18 16,22 26,18 C36,14 44,16 54,12 C64,8 72,10 82,7 C90,5 96,6 100,4")
-        + _premium_kpi_html(f"{cust_roi+int_roi:,.2f}%", "Saved ROI", "#c2410c", "#f97316",
+        + _premium_kpi_html(cust_roi+int_roi, "Saved ROI", "#c2410c", "#f97316",
                             "Return on investment", "growth",
-                            count=cust_roi+int_roi, count_format="percent", uid="d",
+                            count=cust_roi+int_roi, count_format="decimal", uid="d",
                             spark="M0,26 C10,24 18,20 28,22 C38,24 46,16 56,18 C66,20 74,12 84,14 C92,15 97,10 100,8")
         + '</div>'
     )
@@ -1406,7 +1339,6 @@ def _render_kpi_row(total, completed, completed_pct, cust_hrs, int_hrs, cust_roi
       function fmt(n,f){
         if(f==='comma')return Math.round(n).toLocaleString('en-US');
         if(f==='decimal')return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
-        if(f==='percent')return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})+'%';
         return Math.round(n).toString();
       }
       document.querySelectorAll('.kpi-v2-value[data-count]').forEach(function(el){
@@ -1485,7 +1417,7 @@ def render_category_panel(panel_title, panel_icon, categories, ideas, state_key,
     wip_c       = len([i for i in ideas if i.get("automation_category")==cat and i.get("status")=="WIP"])
     uat_c       = len([i for i in ideas if i.get("automation_category")==cat and i.get("status")=="UAT"])
     hours_c     = round(sum(idea_hours(i) for i in ideas if i.get("automation_category")==cat), 1)
-    roi_c       = round(sum(idea_roi(i) for i in ideas if i.get("automation_category")==cat), 1)
+    roi_c       = round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category")==cat), 1)
     success_pct = round(completed_c/total_c*100, 1) if total_c else 0.0
 
     st.markdown(f"""
@@ -1503,7 +1435,7 @@ def render_category_panel(panel_title, panel_icon, categories, ideas, state_key,
           </div>
           <div class="cat-insight-grid" style="margin-top:10px;">
             <div class="cat-insight-stat"><div class="v" style="color:#7c3aed;">{hours_c:,.0f}</div><div class="l">HRS SAVED</div></div>
-            <div class="cat-insight-stat"><div class="v" style="color:#b45309;">{roi_c:,.2f}%</div><div class="l">ROI</div></div>
+            <div class="cat-insight-stat"><div class="v" style="color:#b45309;">{roi_c}</div><div class="l">ROI</div></div>
             <div class="cat-insight-stat" style="grid-column:span 2;"><div class="v" style="color:{color};">{success_pct}%</div><div class="l">SUCCESS RATE</div></div>
           </div>
         </div>
@@ -1529,7 +1461,7 @@ def _parent_summary(parent, all_ideas):
     n = len(kids)
     done = len([k for k in kids if k.get("status")=="Completed"])
     pct  = round(done/n*100, 1) if n else 0
-    roi  = round(sum(idea_roi(k) for k in kids), 1)
+    roi  = round(sum(float(k.get("roi",0) or 0) for k in kids), 1)
     hrs  = round(sum(idea_hours(k) for k in kids), 1)
     return {"children": n, "completion_pct": pct, "roi": roi, "hours": hrs}
 
@@ -1600,7 +1532,7 @@ def _render_kanban_card(idea, status, color, all_ideas, id_to_idea, engineers, d
             st.markdown(
                 f'<div style="font-size:10px;color:#64748b;margin-bottom:6px;">'
                 f'🧩 {summary["children"]} child card(s) · {summary["completion_pct"]}% complete · '
-                f'ROI {summary["roi"]:,.2f}% · {summary["hours"]:,.0f} hrs saved</div>',
+                f'ROI {summary["roi"]} · {summary["hours"]:,.0f} hrs saved</div>',
                 unsafe_allow_html=True,
             )
 
@@ -2182,7 +2114,7 @@ def page_feasibility():
             "New Process (hrs)": fd.get("new_process_time", draft.get("new_process_time", "")),
             "FTE": fd.get("fte", draft.get("fte", "")),
             "Frequency": fd.get("freq", draft.get("freq", "")),
-            "ROI": f"{idea_roi(i):.2f}%",
+            "ROI": round(float(i.get("roi", 0) or 0), 2),
             "Priority": i.get("priority_label", ""),
         })
     if eng_rows:
@@ -2278,9 +2210,9 @@ def page_feasibility():
                 per_occurrence = 0.0
                 if baseline and baseline > newp:
                     per_occurrence = baseline - newp
-                annual_saved = per_occurrence * FREQ_MULT.get(freq, FREQ_MULT["Daily"])
-                roi = round(((annual_saved - eng_ef) / eng_ef * 100) if eng_ef else 0.0, 2)
-                st.info(f"📈 Computed ROI: **{roi}%**  —  Savings per occurrence: {per_occurrence} hrs  —  Annual saved hrs: {annual_saved:,.1f}")
+                annual_saved = per_occurrence * 1 * FREQ_MULT.get(freq, FREQ_MULT["Daily"])
+                roi = round((annual_saved / eng_ef) if eng_ef else 0.0, 2)
+                st.info(f"📈 Computed ROI: **{roi}**  —  Savings per occurrence: {per_occurrence} hrs  —  Annual saved hrs: {annual_saved:,.1f}")
 
                 bcol1, bcol2 = st.columns(2)
                 with bcol1:
@@ -2323,7 +2255,7 @@ def page_feasibility():
                     st.session_state["_feas_outlook_url"]   = url
                     st.session_state["_feas_outlook_label"] = (
                         f"Notify PL/SPL ({idea.get('pl_name','')}) — Feasibility complete for {idea.get('idea_name','')}")
-                    st.success(f"✅ Submitted. ROI: {roi:.2f}% | VSM: {fmt_d(vsm_date)}. Click Outlook above to notify PL/SPL.")
+                    st.success(f"✅ Submitted. ROI: {roi} | VSM: {fmt_d(vsm_date)}. Click Outlook above to notify PL/SPL.")
                     st.rerun()
 
             with st.expander("📅 Schedule a Meeting"):
@@ -2398,7 +2330,7 @@ def page_approval():
 
     for idea in wip_ideas:
         fd = idea.get("feasibility_data",{}) or {}
-        with st.expander(f"💡 {idea.get('idea_name','(no name)')}  —  ROI: {idea_roi(idea):.2f}%  |  {idea.get('priority_label','')}"):
+        with st.expander(f"💡 {idea.get('idea_name','(no name)')}  —  ROI: {round(idea.get('roi',0),2)}  |  {idea.get('priority_label','')}"):
             col1,col2 = st.columns(2)
             with col1:
                 st.markdown(f"**Engineer(s):** {engineers_display(idea)}")
@@ -2418,7 +2350,7 @@ def page_approval():
                 else:
                     st.markdown(f"**Manual Effort:** {fd.get('manual','-')} hrs | **FTE:** {fd.get('fte','-')} | **Freq:** {fd.get('freq','-')}")
                 st.markdown(f"**Automation Effort:** {fd.get('eng','-')} hrs")
-                st.markdown(f"**ROI:** {idea_roi(idea):.2f}%")
+                st.markdown(f"**ROI:** {round(idea.get('roi',0),2)}")
             if idea.get("feasibility_comments"):
                 st.caption(f"💬 {idea['feasibility_comments']}")
             if idea.get("delivery_date"):
@@ -2537,8 +2469,8 @@ def page_dashboard():
     def cnt_cat_ac(cat,ac): return len([i for i in ideas if i.get("category")==cat and i.get("automation_category")==ac])
     def cnt_ac(ac):    return len([i for i in ideas if i.get("automation_category")==ac])
     def hrs_cat(cat):  return round(sum(idea_hours(i) for i in ideas if i.get("category")==cat),1)
-    def roi_cat(cat):  return round(sum(idea_roi(i) for i in ideas if i.get("category")==cat),2)
-    def roi_ac(ac):    return round(sum(idea_roi(i) for i in ideas if i.get("automation_category")==ac),2)
+    def roi_cat(cat):  return round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("category")==cat),2)
+    def roi_ac(ac):    return round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category")==ac),2)
 
     total     = len(ideas)
     cust_hrs  = hrs_cat("Customer Requirement")
@@ -2568,8 +2500,8 @@ def page_dashboard():
         auto_total_ideas = len([i for i in ideas if i.get("automation_category") in AUTOMATION_CATS])
         ai_total_ideas   = len([i for i in ideas if i.get("automation_category") in AI_CATS])
         proj_count       = len({i.get("project","") for i in ideas if i.get("project")})
-        auto_roi = round(sum(idea_roi(i) for i in ideas if i.get("automation_category","") in AUTOMATION_CATS),1)
-        ai_roi = round(sum(idea_roi(i) for i in ideas if i.get("automation_category","") in AI_CATS),1)
+        auto_roi = round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category","") in AUTOMATION_CATS),1)
+        ai_roi = round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category","") in AI_CATS),1)
 
         auto_total = len([i for i in ideas if i.get("automation_category","") in AUTOMATION_CATS])
         ai_total   = len([i for i in ideas if i.get("automation_category","") in AI_CATS])
@@ -2577,8 +2509,8 @@ def page_dashboard():
         ai_done    = len([i for i in ideas if i.get("automation_category","") in AI_CATS and i.get("status")=="Completed"])
         auto_wip   = len([i for i in ideas if i.get("automation_category","") in AUTOMATION_CATS and i.get("status")=="WIP"])
         ai_wip     = len([i for i in ideas if i.get("automation_category","") in AI_CATS and i.get("status")=="WIP"])
-        auto_roi   = round(sum(idea_roi(i) for i in ideas if i.get("automation_category","") in AUTOMATION_CATS),1)
-        ai_roi     = round(sum(idea_roi(i) for i in ideas if i.get("automation_category","") in AI_CATS),1)
+        auto_roi   = round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category","") in AUTOMATION_CATS),1)
+        ai_roi     = round(sum(float(i.get("roi",0) or 0) for i in ideas if i.get("automation_category","") in AI_CATS),1)
 
         selected_category = ""
         if hasattr(st, "query_params"):
@@ -2594,7 +2526,7 @@ def page_dashboard():
             completed = len([i for i in subset if i.get("status") == "Completed"])
             wip = len([i for i in subset if i.get("status") == "WIP"])
             uat = len([i for i in subset if i.get("status") == "UAT"])
-            roi = round(sum(idea_roi(i) for i in subset),1)
+            roi = round(sum(float(i.get("roi",0) or 0) for i in subset),1)
             hrs = round(sum(idea_hours(i) for i in subset),1)
             return total, completed, wip, uat, roi, hrs
 
@@ -2623,7 +2555,7 @@ def page_dashboard():
             <div class="detail-card">
               <div class="detail-title">{selected_label}</div>
               <div class="detail-value">{total}</div>
-              <div class="detail-meta">ROI <strong>{roi:,.2f}%</strong> · {hrs:,.0f} hrs saved</div>
+              <div class="detail-meta">ROI <strong>{roi}</strong> · {hrs:,.0f} hrs saved</div>
               <div class="detail-sub">{completed} Done · {wip} WIP · {uat} UAT</div>
             </div>
           </div>'''
@@ -2918,7 +2850,7 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
                 if key not in region_data:
                     region_data[key] = {"count":0,"roi":0.0}
                 region_data[key]["count"] += 1
-                region_data[key]["roi"] += idea_roi(i)
+                region_data[key]["roi"] += float(i.get("roi",0) or 0)
 
             no_region_count = len([i for i in ideas if not (i.get("region","") or "").strip()])
             region_counts = {
@@ -2985,7 +2917,7 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
             var count = p.value[2];
             if (!count) return '<b>' + p.name + '</b><br/>No ideas yet';
             var pct = totalCount ? ((count / totalCount) * 100).toFixed(1) : 0;
-            return '<b>' + p.name + '</b><br/>Ideas: <b>' + count + '</b> (' + pct + '%)<br/>ROI: <b>' + (p.data.roi||0) + '%</b>';
+            return '<b>' + p.name + '</b><br/>Ideas: <b>' + count + '</b> (' + pct + '%)<br/>ROI: <b>' + (p.data.roi||0) + '</b>';
           }}
         }},
         visualMap: {{
@@ -3101,18 +3033,19 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
             for i in ideas:
                 row = {c: i.get(c,"") for c in cols_show}
                 fd = i.get("feasibility_data", {}) or {}
-                draft = fd.get("_draft", {}) or {}
                 try:
-                    baseline_raw = fd.get("baseline_process_time", draft.get("baseline_process_time"))
-                    baseline = float(baseline_raw or 0) if baseline_raw not in (None, "") else None
+                    baseline = float(fd.get("baseline_process_time") or 0) if fd.get("baseline_process_time") not in (None, "") else None
                 except:
                     baseline = None
                 try:
-                    newp_raw = fd.get("new_process_time", draft.get("new_process_time"))
-                    newp = float(newp_raw or 0) if newp_raw not in (None, "") else None
+                    newp = float(fd.get("new_process_time") or 0) if fd.get("new_process_time") not in (None, "") else None
                 except:
                     newp = None
-                freq_val = fd.get("freq", draft.get("freq","Daily"))
+                try:
+                    fte_val = float(fd.get("fte") or 0)
+                except:
+                    fte_val = 0.0
+                freq_val = fd.get("freq","Daily")
                 if baseline is not None and newp is not None and baseline > newp:
                     savings_per_occ = baseline - newp
                 else:
@@ -3120,13 +3053,12 @@ html,body{{width:100%;height:100%;overflow:hidden;background:#000;font-family:'I
                         savings_per_occ = float(fd.get("manual", 0) or 0)
                     except:
                         savings_per_occ = 0.0
-                annual_saved = idea_hours(i)
+                annual_saved = savings_per_occ * fte_val * FREQ_MULT.get(freq_val, FREQ_MULT["Daily"])
 
                 row["Baseline (hrs)"] = baseline if baseline is not None else ""
                 row["New (hrs)"] = newp if newp is not None else ""
                 row["Savings/occ (hrs)"] = round(savings_per_occ, 2)
                 row["Annual Saved Hrs"] = round(annual_saved, 1)
-                row["roi"] = f"{idea_roi(i):.2f}%"
                 try:
                     auto_eff_raw = fd.get("eng", None)
                     auto_eff = float(auto_eff_raw) if auto_eff_raw not in (None, "") else None
